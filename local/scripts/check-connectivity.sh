@@ -147,6 +147,9 @@ check_nc() {
 # check_devtcp: перенаправление /dev/tcp (только bash; в dash/sh его нет).
 check_devtcp() {
   local rc=0
+  # $1/$2 намеренно в одинарных кавычках: раскрываются во вложенном bash -c,
+  # host/port передаются аргументами, а не подставляются в строку команды.
+  # shellcheck disable=SC2016
   run_with_timeout "$TIMEOUT" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$HOST" "$PORT" 2>/dev/null || rc=$?
   return "$rc"
 }
