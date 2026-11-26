@@ -1,11 +1,11 @@
 # Локальная машина: Tailscale + сервис
 
-Здесь описано, как подключить локальную машину (ноутбук, рабочую станцию) к тому же tailnet, что и VPS с Traefik, и открыть на ней сервис, чтобы Traefik мог проксировать на `http://100.x.y.z:PORT`.
+Здесь описано, как подключить локальную машину (ноутбук, рабочую станцию) к тому же tailnet, что и VPS с Traefik, и открыть на ней сервис, чтобы egress-контейнер `tailscale-egress` на VPS мог проксировать на `100.x.y.z:PORT`.
 
-Общая схема и деплой на VPS описаны в [корневом README](../README.md). Готовый маршрут для opencode лежит в [`../dynamic/opencode.yml`](../dynamic/opencode.yml).
+Общая схема и деплой на VPS описаны в [корневом README](../README.md). Маршрут для opencode задаётся labels в [`../compose.yaml`](../compose.yaml) и переменными в [`../.env.example`](../.env.example).
 
 ```
-Браузер → HTTPS → Traefik (VPS) → Tailscale overlay → локальная машина:4096
+Браузер → HTTPS → Traefik (VPS) → tailscale-egress (VPS) → Tailscale overlay → локальная машина:4096
 ```
 
 Содержимое каталога:
@@ -14,7 +14,7 @@
 |---|---|
 | [`.env.example`](.env.example) | Шаблон переменных. Скопируйте в `.env` (он в `.gitignore`) и заполните. |
 | [`scripts/install-tailscale.sh`](scripts/install-tailscale.sh) | Ставит Tailscale на Debian/Ubuntu и входит в tailnet без интерактивного ввода. |
-| [`scripts/check-connectivity.sh`](scripts/check-connectivity.sh) | Проверяет TCP- и (по желанию) HTTP-доступность `<host>:<port>`. Запускается с VPS. |
+| [`scripts/check-connectivity.sh`](scripts/check-connectivity.sh) | Проверяет TCP- и (по желанию) HTTP-доступность `<host>:<port>`. Запускается с любого узла tailnet. |
 
 ```bash
 cp .env.example .env   # затем впишите реальный TAILSCALE_AUTHKEY; .env не коммитить
@@ -109,7 +109,7 @@ sudo tailscale up --login-server=https://headscale.example.com \
 | Параметр | Значение для этой машины | Почему |
 |---|---|---|
 | Reusable | **нет** (one-off) | Утечка многоразового ключа опаснее. |
-| Ephemeral | **нет** | Ephemeral-узел удаляется, когда долго офлайн. При повторном входе он получает **новый IP**, и `url` в YAML на VPS перестаёт работать. |
+| Ephemeral | **нет** | Ephemeral-узел удаляется, когда долго офлайн. При повторном входе он получает **новый IP**, и `TS_TAILNET_TARGET_IP` в `.env` на VPS перестаёт работать. |
 | Pre-approved | да, если включено device approval | Иначе узел ждёт ручного одобрения. |
 | Tags | по желанию (например, `tag:dev-backend`) | У тегированных узлов нет node key expiry, а ACL получаются аккуратнее. Цена: узел теряет привязку к пользователю. |
 
@@ -124,20 +124,22 @@ sudo tailscale up --login-server=https://headscale.example.com \
 
 ---
 
-## Шаг 3. `tailscale ip -4`: IP для YAML на VPS
+## Шаг 3. `tailscale ip -4`: IP для `.env` на VPS
 
 ```bash
 tailscale ip -4
 # 100.x.y.z
 ```
 
-Вставьте этот IP в `url` сервиса в `dynamic/*.yml` на VPS, например в [`../dynamic/opencode.yml`](../dynamic/opencode.yml):
+Впишите этот IP в `.env` на VPS (или в секрет `APP_ENV` для GitHub Actions), см. [`../.env.example`](../.env.example):
 
-```yaml
-url: "http://100.x.y.z:4096"
+```env
+TS_TAILNET_TARGET_IP=100.x.y.z
+OPENCODE_PORT=4096
 ```
 
-- Используйте **числовой** `100.x.y.z`, а не MagicDNS-имя. `*.ts.net` обычно не резолвится внутри контейнера Traefik.
+- Используйте **числовой** `100.x.y.z`, а не MagicDNS-имя.
+- После смены IP перезапустите контейнер: `docker compose up -d --force-recreate`.
 - IP не меняется, пока узел существует. Поэтому ключ должен быть non-ephemeral (шаг 2).
 
 ---
@@ -154,7 +156,7 @@ OPENCODE_SERVER_PASSWORD='…' opencode serve --hostname 0.0.0.0 --port 4096
 
 - **`OPENCODE_SERVER_PASSWORD` обязателен.** Без него открыты все эндпоинты, включая PTY WebSocket, то есть shell на этой машине. За Traefik это фактически публичный RCE. Без пароля `serve` предупреждает: `server is unsecured`.
 - С паролем включается HTTP Basic auth. Имя пользователя по умолчанию `opencode`, его можно сменить через `OPENCODE_SERVER_USERNAME`.
-- Пароль задаётся **только** в окружении локальной машины (или в локальном `.env`). Никогда не кладите его в Traefik YAML.
+- Пароль задаётся **только** в окружении локальной машины (или в локальном `.env`). Никогда не кладите его в `.env` VPS или в labels Traefik.
 - Всегда указывайте `--port 4096` явно. Значение по умолчанию `0` означает «попробовать 4096, потом любой свободный порт». Если 4096 занят, сервер молча уйдёт на случайный порт.
 - Более строгий вариант: `--hostname 100.x.y.z` (tailnet-IP). Тогда сервис не виден в локальной сети, только в tailnet.
 - opencode отдаёт только plain HTTP. TLS терминируется на Traefik.
@@ -179,7 +181,14 @@ OPENCODE_SERVER_PASSWORD='…' opencode serve --hostname 0.0.0.0 --port 4096
 
 ## Шаг 5. Проверка с VPS
 
-Скопируйте `scripts/check-connectivity.sh` на VPS (или любой узел tailnet) и запустите **оттуда**:
+Хост VPS сам не в tailnet — в tailnet только контейнер `tailscale-egress`. Поэтому проверяйте изнутри контейнера (в образе есть busybox `nc`):
+
+```bash
+docker exec tailscale-egress tailscale ping 100.x.y.z
+docker exec tailscale-egress nc -zv -w 5 100.x.y.z 4096
+```
+
+Скрипт `scripts/check-connectivity.sh` (ему нужен bash, которого нет в образе) запускайте с любого **другого** узла tailnet:
 
 ```bash
 ./check-connectivity.sh 100.x.y.z 4096
@@ -210,7 +219,7 @@ OPENCODE_SERVER_PASSWORD='…' opencode serve --hostname 0.0.0.0 --port 4096
 | Команда | Что делает |
 |---|---|
 | `tailscale status` | Состояние подключения и список пиров. Узел VPS должен быть виден. |
-| `tailscale ip -4` | IP этой машины для YAML. |
+| `tailscale ip -4` | IP этой машины для `TS_TAILNET_TARGET_IP`. |
 | `tailscale ping 100.x.y.z` | Проверка связи с пиром через tailnet. |
 | `tailscale down` | Отключиться. Узел и его IP **сохраняются**, `tailscale up` подключит обратно без повторной аутентификации. Маршрут на время отключения будет отвечать 502/504. |
 | `tailscale logout` | Отключиться **и** завершить сессию. Для повторного входа нужен новый ключ или браузер. |

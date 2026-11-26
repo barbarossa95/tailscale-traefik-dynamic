@@ -1,0 +1,90 @@
+# Tailscale egress-прокси для уже работающего Traefik (Docker provider).
+#
+# Схема: Traefik → tailscale-egress:<PORT> (сеть traefik-public)
+#        → iptables DNAT (TS_TAILNET_TARGET_IP) → tailnet → локальная машина:<PORT>
+#
+# Требуется:
+#   - внешняя Docker-сеть traefik-public, к которой подключён Traefik;
+#   - заполненный .env (см. .env.example);
+#   - /dev/net/tun на хосте VPS.
+# Запуск: docker compose up -d
+# Маршрут: https://${OPENCODE_SUBDOMAIN}.${DOMAIN}
+#
+# Статическую конфигурацию Traefik (entrypoints, cert resolvers) этот файл не трогает.
+
+services:
+  tailscale-egress:
+    image: tailscale/tailscale:${TS_VERSION:-stable}
+    container_name: tailscale-egress
+    hostname: ${TS_HOSTNAME:-vps-traefik-egress}
+    environment:
+      # Ключ нужен только при первой регистрации: дальше нода живёт из TS_STATE_DIR.
+      TS_AUTHKEY: ${TS_AUTHKEY:?TS_AUTHKEY must be set}
+      TS_AUTH_ONCE: "true"
+      TS_HOSTNAME: ${TS_HOSTNAME:-vps-traefik-egress}
+      TS_STATE_DIR: /var/lib/tailscale
+      # Kernel mode обязателен: DNAT в tailnet работает только с настоящим tailscale0.
+      TS_USERSPACE: "false"
+      # Весь входящий не-tailnet трафик (любой порт) уходит на этот tailnet-IP.
+      TS_TAILNET_TARGET_IP: ${TS_TAILNET_TARGET_IP:?TS_TAILNET_TARGET_IP (tailnet IP of the local machine) must be set}
+      # Например: --advertise-tags=tag:vps  или  --login-server=https://headscale.example.com
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+      TS_ACCEPT_DNS: "false"
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
+    volumes:
+      # Именованный том: переживает git reset --hard и пересоздание контейнера.
+      - tailscale-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      # containerboot не может сам включить форвардинг в непривилегированном контейнере.
+      net.ipv4.ip_forward: "1"
+    healthcheck:
+      # Traefik не маршрутизирует на контейнер, пока он не healthy.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9002/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - traefik-public
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-public"
+
+      # --- opencode (opencode serve --port 4096 на локальной машине) ---
+      # Имена opencode / opencode-svc должны быть уникальны среди labels ВСЕХ ваших compose-стеков.
+      - "traefik.http.routers.opencode.rule=Host(`${OPENCODE_SUBDOMAIN:-opencode}.${DOMAIN:?DOMAIN must be set}`)"
+      - "traefik.http.routers.opencode.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.opencode.tls=true"
+      # Имя резолвера из certificatesResolvers.<name> статической конфигурации Traefik.
+      - "traefik.http.routers.opencode.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.opencode.service=opencode-svc"
+      # Порт сервиса на локальной машине: DNAT сохраняет порт назначения.
+      - "traefik.http.services.opencode-svc.loadbalancer.server.port=${OPENCODE_PORT:-4096}"
+
+      # --- Шаблон второго сервиса на той же машине (раскомментируйте и переименуйте) ---
+      # - "traefik.http.routers.myapp.rule=Host(`myapp.${DOMAIN}`)"
+      # - "traefik.http.routers.myapp.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      # - "traefik.http.routers.myapp.tls=true"
+      # - "traefik.http.routers.myapp.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      # - "traefik.http.routers.myapp.service=myapp-svc"
+      # - "traefik.http.services.myapp-svc.loadbalancer.server.port=8080"
+
+      # --- Опционально: дополнительный слой защиты перед opencode ---
+      # Ограничение по IP:
+      # - "traefik.http.middlewares.opencode-allow.ipallowlist.sourcerange=203.0.113.0/24"
+      # - "traefik.http.routers.opencode.middlewares=opencode-allow"
+      # basicAuth: каждый $ в хэше htpasswd экранируйте как $$.
+      # - "traefik.http.middlewares.opencode-auth.basicauth.users=user:$$2y$$05$$..."
+
+volumes:
+  tailscale-state:
+
+networks:
+  traefik-public:
+    external: true

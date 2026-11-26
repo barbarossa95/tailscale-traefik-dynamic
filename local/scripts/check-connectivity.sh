@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # check-connectivity.sh — проверка TCP-доступности <host>:<port> и, по желанию,
-# HTTP-ответа. Запускается на VPS (или любом узле tailnet) против tailnet-IP
-# локальной машины.
+# HTTP-ответа. Запускается на любом узле tailnet против tailnet-IP локальной
+# машины. На VPS в tailnet только контейнер tailscale-egress (без bash):
+# там используйте `docker exec tailscale-egress nc -zv -w 5 <ip> <port>`.
 #
 # Использование:
 #   check-connectivity.sh [-t SECONDS] [--http [PATH]] <host> <port>

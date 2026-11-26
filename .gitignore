@@ -3,3 +3,4 @@
 *.pem
 acme.json
 *.htpasswd
+tailscale-state/

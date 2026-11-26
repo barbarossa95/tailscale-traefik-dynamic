@@ -2,36 +2,39 @@
 
 ## Назначение
 
-Репозиторий содержит **динамическую конфигурацию Traefik** (YAML для file provider) и документацию со скриптами для локальной машины. Вместе они публикуют сервис с локальной машины, которая стоит за NAT, через уже работающий на VPS Traefik. Трафик от VPS до локальной машины идёт по Tailscale (WireGuard overlay).
+Публикует сервис с локальной машины за NAT через **уже работающий в Docker Traefik** на VPS. Трафик от VPS до локальной машины идёт по Tailscale (WireGuard overlay).
 
-Основной сценарий — [opencode](https://github.com/anomalyco/opencode) (`opencode serve` на порту `4096`). Шаблон подходит для любого HTTP-сервиса.
+Репозиторий содержит один Docker-контейнер `tailscale/tailscale`, который работает как **egress-прокси в tailnet**. Traefik находит его через **Docker labels**, вся настройка задаётся переменными окружения в `compose.yaml` и `.env`. Есть деплой через GitHub Actions.
 
-> **Репозиторий НЕ управляет статической конфигурацией Traefik.** Здесь нет `traefik.yml`, entrypoints, `certificatesResolvers`, docker-compose для Traefik и инструкций по его установке. Предполагается, что Traefik v3 уже запущен и настроен. Здесь только файлы, которые кладутся в каталог `providers.file.directory`.
+Основной сценарий — [opencode](https://github.com/anomalyco/opencode) (`opencode serve` на порту `4096`). Подходит для любого HTTP-сервиса на той же машине.
+
+> **Репозиторий НЕ управляет Traefik.** Здесь нет `traefik.yml`, entrypoints, `certificatesResolvers`, docker-compose для Traefik и инструкций по его установке. Предполагается, что Traefik уже запущен в Docker с Docker provider и подключён к внешней сети `traefik-public`. Сам контейнер Traefik не меняется.
 
 Структура:
 
 | Путь | Что это |
 |---|---|
-| [`dynamic/opencode.yml`](dynamic/opencode.yml) | Готовый роутер `opencode` и сервис `opencode-svc` для opencode |
-| [`dynamic/_example-service.yml`](dynamic/_example-service.yml) | Шаблон для нового сервиса с закомментированными middlewares. **Не деплоить как есть** |
+| [`compose.yaml`](compose.yaml) | Контейнер `tailscale-egress` с labels для роутера `opencode` и сервиса `opencode-svc` |
+| [`.env.example`](.env.example) | Все переменные; скопировать в `.env` |
+| [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) | Деплой на VPS по SSH при push в `main` |
 | [`local/README.md`](local/README.md) | Подключение локальной машины к tailnet и запуск сервиса |
-| [`local/scripts/check-connectivity.sh`](local/scripts/check-connectivity.sh) | Проверка доступности `100.x.y.z:PORT` с VPS |
-| [`docs/traefik-dynamic-notes.md`](docs/traefik-dynamic-notes.md) | Как file provider загружает каталог, hot reload, namespaces провайдеров, приоритеты |
+| [`local/scripts/check-connectivity.sh`](local/scripts/check-connectivity.sh) | Проверка доступности `100.x.y.z:PORT` с любого узла tailnet |
+| [`docs/tailscale-egress-notes.md`](docs/tailscale-egress-notes.md) | Как работает egress-прокси, kernel vs userspace, отвергнутые альтернативы |
 
 ## Схема
 
 ```mermaid
 flowchart LR
-    user["Browser"] -->|"HTTPS :443<br/>sub.your-domain.com"| traefik
+    user["Browser"] -->|"HTTPS :443<br/>opencode.your-domain.com"| traefik
 
-    subgraph vps["VPS (public IP)"]
-        traefik["Traefik<br/>websecure + certResolver<br/>file provider: dynamic/*.yml"]
-        ts_vps["tailscaled<br/>(host, or sidecar via<br/>network_mode: service:tailscale)<br/>tag:vps"]
-        traefik -->|"http://100.x.y.z:4096"| ts_vps
+    subgraph vps["VPS (Docker)"]
+        traefik["Traefik<br/>Docker provider<br/>websecure + certResolver"]
+        egress["tailscale-egress<br/>kernel mode, tag:vps<br/>TS_TAILNET_TARGET_IP"]
+        traefik -->|"http://tailscale-egress:4096<br/>сеть traefik-public<br/>(labels)"| egress
     end
 
-    subgraph tailnet["Tailscale overlay (WireGuard, ACL: tag:vps → tag:dev:4096)"]
-        ts_vps <-->|"encrypted"| ts_dev
+    subgraph tailnet["Tailscale overlay (ACL: tag:vps → tag:dev:4096)"]
+        egress <-->|"DNAT → 100.x.y.z:4096<br/>WireGuard"| ts_dev
     end
 
     subgraph local["Local machine (behind NAT)"]
@@ -43,93 +46,95 @@ flowchart LR
     le["Let's Encrypt (ACME)"] -.->|"certificate"| traefik
 ```
 
+Как это работает: Traefik по labels отправляет запрос на IP контейнера `tailscale-egress` в сети `traefik-public` и порт `OPENCODE_PORT`. В контейнере `containerboot` (из официального образа) по `TS_TAILNET_TARGET_IP` поставил iptables DNAT + SNAT: весь входящий не-tailnet трафик **на любой порт** уходит на этот tailnet-IP, порт сохраняется. Подробности — в [`docs/tailscale-egress-notes.md`](docs/tailscale-egress-notes.md).
+
 ## Предварительные требования
 
-- **Traefik v3** на VPS с включённым file provider в режиме каталога:
-  ```yaml
-  # фрагмент статической конфигурации — приведён только для ориентира, репозиторий её не содержит
-  providers:
-    file:
-      directory: /etc/traefik/dynamic
-      watch: true
+- **Traefik в Docker** с Docker provider (`exposedByDefault` любой — в labels стоит `traefik.enable=true`), подключённый к внешней сети `traefik-public`:
+  ```bash
+  docker network create traefik-public   # если ещё не создана
   ```
-  Используйте `directory`, а не `filename`. Если Traefik в Docker, монтируйте **каталог целиком**, а не отдельные файлы (подробнее в [`docs/traefik-dynamic-notes.md`](docs/traefik-dynamic-notes.md)).
-- **Entrypoint** с TLS (в примерах — `websecure`) и **cert resolver** (в примерах — `letsencrypt`). Имена должны совпадать с вашей статической конфигурацией.
-- **DNS:** A/AAAA-запись поддомена (например `opencode.your-domain.com`) указывает на публичный IP VPS.
-- **VPS в tailnet.** Есть два варианта, `servers[].url` (`http://100.x.y.z:PORT`) в обоих одинаковый:
-  - **(a) `tailscaled` на хосте VPS** (обычная установка в kernel mode). Traefik как бинарник на хосте или с `network_mode: host` ходит на `100.x` напрямую. Traefik в Docker на bridge-сети обычно тоже доходит через маршрутизацию и NAT хоста (официально не подтверждено). Если нет, проверьте правила FORWARD в firewalld/ufw или переключите Traefik на `network_mode: host`.
-  - **(b) Sidecar-контейнер `tailscale/tailscale`**, Traefik запущен с `network_mode: service:tailscale`. **Sidecar-вариант требует kernel mode: `TS_USERSPACE=false`, устройство `/dev/net/tun` и `cap_add: [NET_ADMIN]`.** Официальный образ по умолчанию работает в userspace mode, где Traefik не может напрямую подключиться к `100.x`. Порты 80/443 публикуются на сервисе `tailscale`, а не на Traefik. Также нужен постоянный `TS_STATE_DIR`, иначе после рестарта контейнер станет новой нодой.
+- **Entrypoint** с TLS (по умолчанию `websecure`) и **cert resolver** (по умолчанию `letsencrypt`). Имена задаются в `.env` и должны совпадать со статической конфигурацией Traefik.
+- **DNS:** A/AAAA-запись поддомена (например `opencode.your-domain.com`) указывает на VPS.
+- **`/dev/net/tun`** на хосте VPS (есть почти везде; на OpenVZ/LXC-VPS может отсутствовать — тогда этот вариант не подходит).
+- **Аккаунт Tailscale** (или Headscale) и auth key для VPS-контейнера (см. [Ключи](#ключи-tailscale)).
+- **Локальная машина** в том же tailnet, сервис слушает `0.0.0.0` или tailnet-IP. См. [`local/README.md`](local/README.md).
 
-  Установка и настройка Traefik и sidecar здесь не описываются — это только упоминание.
-- **Локальная машина** в том же tailnet, сервис слушает `0.0.0.0` или tailnet IP. См. [`local/README.md`](local/README.md).
+## Деплой (4 шага)
 
-## Деплой (5 шагов)
-
-1. **Подключите локальную машину к tailnet** и запустите сервис — по [`local/README.md`](local/README.md). Для opencode обязателен `OPENCODE_SERVER_PASSWORD` (см. [Безопасность](#безопасность)).
-
-2. **Узнайте tailnet IP** локальной машины:
+1. **Локальная машина:** подключите к tailnet, запустите сервис и узнайте IP — по [`local/README.md`](local/README.md):
    ```bash
-   tailscale ip -4
+   tailscale ip -4                     # → 100.x.y.z
+   OPENCODE_SERVER_PASSWORD='…' opencode serve --hostname 0.0.0.0 --port 4096
    ```
-   С VPS проверьте, что порт доступен:
+   Пароль opencode обязателен (см. [Безопасность](#безопасность)).
+
+2. **Заполните `.env`:**
    ```bash
-   local/scripts/check-connectivity.sh --http /global/health 100.x.y.z 4096
+   cp .env.example .env
    ```
-   Использование: `local/scripts/check-connectivity.sh [-t SECONDS] [--http [PATH]] <host> <port>`. Коды выхода: `0` — доступен, `1` — недоступен, `2` — ошибка аргументов, `3` — TCP открыт, но HTTP-ответа нет (только с `--http`). С заданным паролем opencode ответ `401` — это нормально.
+   Минимум: `DOMAIN`, `TS_TAILNET_TARGET_IP` (числовой `100.x.y.z`), `TS_AUTHKEY`. Проверьте `TRAEFIK_ENTRYPOINT` и `TRAEFIK_CERTRESOLVER`. Закрепите `TS_VERSION`.
 
-3. **Скопируйте YAML в каталог file provider на VPS:** [`dynamic/opencode.yml`](dynamic/opencode.yml) или переименованную копию шаблона. **Никогда не деплойте сам [`dynamic/_example-service.yml`](dynamic/_example-service.yml).** File provider разрешает дубликаты имён по алфавитному порядку файлов: побеждает первый, а `_` сортируется первым. Если забыть переименовать роутер в копии, шаблон молча перекроет новый маршрут, а в логе будет только `WRN HTTP router already configured, skipping`.
+3. **Запустите на VPS** — вручную или через [GitHub Actions](#деплой-через-github-actions):
    ```bash
-   scp dynamic/opencode.yml vps:/etc/traefik/dynamic/opencode.yml
+   docker compose up -d --wait
    ```
+   Без обязательных переменных compose сразу падает с понятной ошибкой (`${VAR:?…}`).
 
-4. **Замените плейсхолдеры:**
-   - ``Host(`opencode.your-domain.com`)`` — ваш поддомен;
-   - `certResolver: letsencrypt` — точное имя из `certificatesResolvers.<name>` статической конфигурации (регистр важен);
-   - `url: "http://100.x.y.z:4096"` — числовой IP из `tailscale ip -4`. Не используйте MagicDNS (`*.ts.net`): внутри контейнера Traefik он обычно не резолвится.
-
-   Опционально проверьте файлы по JSON-схеме:
+4. **Проверьте:**
    ```bash
-   uvx check-jsonschema --schemafile https://www.schemastore.org/traefik-v3-file-provider.json dynamic/*.yml
+   docker compose ps                                          # tailscale-egress: healthy
+   docker exec tailscale-egress tailscale status              # локальная машина видна
+   docker exec tailscale-egress nc -zv -w 5 100.x.y.z 4096    # порт открыт
+   curl -I https://opencode.your-domain.com                   # 401 от opencode + валидный сертификат
    ```
-   Схема поддерживается сообществом, она строгая и немного отстаёт от Traefik (возможны ложные срабатывания на новые поля вроде `observability`, `parentRefs`, `preservePath`). Дубликаты имён и неверные имена resolver она не ловит.
+   В dashboard Traefik должны появиться `opencode@docker` и `opencode-svc@docker`.
 
-5. **Проверьте hot reload:**
-   - логи Traefik: нет `Error occurred during watcher callback` и `ERR ...` по роутеру;
-   - dashboard: роутер `opencode@file` и сервис `opencode-svc@file` без ошибок;
-   - снаружи:
-     ```bash
-     curl -I https://opencode.your-domain.com
-     ```
-     С паролем opencode ожидается `401` от бэкенда и валидный сертификат.
+### Добавить ещё один сервис на той же машине
 
-### Добавить ещё один маршрут (3–4 шага)
+1. Запустите сервис на локальной машине на `0.0.0.0:<PORT>`.
+2. Раскомментируйте шаблон `myapp` в [`compose.yaml`](compose.yaml): уникальные имена роутера/сервиса, уникальный поддомен, нужный `server.port`.
+3. Разрешите порт в ACL Tailscale (`tag:vps` → `tag:dev:<PORT>`).
+4. `docker compose up -d` (или push в `main`).
 
-1. Скопируйте шаблон: `cp dynamic/_example-service.yml dynamic/myapp.yml`.
-2. Переименуйте роутер и сервис в уникальные имена (например `myapp` / `myapp-svc`). Имена должны быть уникальны во **всех** файлах каталога.
-3. Задайте `Host()` (уникальный поддомен), `certResolver`, `url` (`http://100.x.y.z:PORT`), при необходимости раскомментируйте middlewares.
-4. Положите файл в каталог file provider на VPS. Traefik подхватит его сам (`watch: true`).
+Новый контейнер не нужен: DNAT в egress-контейнере работает для всех портов. Для **другой** машины нужен второй egress-сервис со своим `TS_TAILNET_TARGET_IP`, `TS_HOSTNAME`, томом состояния и labels.
 
-## Совместимость с Docker-провайдером
+## Деплой через GitHub Actions
 
-Маршруты из этого репозитория спокойно живут рядом с роутерами из Docker labels:
+Workflow [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) повторяет схему из других проектов: при push в `main` (или вручную) заходит по SSH на VPS, клонирует/обновляет репозиторий в `/opt/apps/<repo>`, записывает `.env` из секрета и выполняет `docker compose up -d --wait`.
 
-- **Имена конфликтуют только внутри одного провайдера.** Ресурсы получают суффикс провайдера: `opencode@file` и `opencode@docker` — разные роутеры и сосуществуют без ошибок. Внутри file provider дубликат имени пропускается (`WRN HTTP router already configured, skipping`, побеждает первый файл по алфавиту). Внутри Docker конфликтующие определения отбрасываются с `defined multiple times with different configurations`.
-- **Совпадающий `rule` — никогда не ошибка.** Traefik молча выбирает один роутер по приоритету:
-  1. длина правила (по умолчанию `priority` = длина `rule`);
-  2. при равенстве — `providers.precedence` (в последних релизах v3), где порядок по умолчанию ставит `docker` выше `file`;
-  3. внутри одного провайдера при равных приоритетах победитель случаен.
+Секреты репозитория (Settings → Secrets and variables → Actions):
 
-  Поэтому если тот же `Host()` есть и в Docker labels, и в файле, по умолчанию ответит Docker-роутер.
-- **Рекомендации:** уникальные имена роутеров/сервисов и **уникальный поддомен на каждый сервис**. Если пересечение неизбежно, задайте явный `priority` на file-роутере.
-- Из файла можно ссылаться на ресурсы другого провайдера с явным суффиксом, например `middlewares: [auth@docker]`.
+| Секрет | Значение |
+|---|---|
+| `SSH_HOST` | Адрес VPS |
+| `SSH_USER` | Пользователь с доступом к Docker |
+| `SSH_PRIVATE_KEY` | Приватный SSH-ключ для входа на VPS |
+| `APP_ENV` | **Всё содержимое** `.env` (многострочный секрет), включая `TS_AUTHKEY` |
 
-Подробности в [`docs/traefik-dynamic-notes.md`](docs/traefik-dynamic-notes.md).
+- На VPS должен быть настроен доступ к репозиторию для `git clone git@github.com:…` (deploy key с правами на чтение).
+- `.env` пишется с `umask 077`. Состояние Tailscale хранится в именованном томе `tailscale-state`, поэтому `git reset --hard` его не трогает.
+- `--wait` завершает job ошибкой, если контейнер не стал healthy за 120 секунд.
+
+## Совместимость с другими Docker-сервисами
+
+- **Имена роутеров и сервисов из labels общие для всех контейнеров** Docker provider. Если другой контейнер объявит `traefik.http.routers.opencode.*` с другой конфигурацией, Traefik отбросит оба определения (`defined multiple times with different configurations`). Держите `opencode` / `opencode-svc` уникальными во всех compose-стеках.
+- **Уникальный поддомен на каждый сервис.** Совпадающий `rule` не ошибка: Traefik молча выберет один роутер по приоритету (длина правила).
+- `traefik.docker.network=traefik-public` обязателен, если контейнер когда-нибудь окажется в нескольких сетях: иначе Traefik может выбрать не тот IP.
 
 ## Безопасность
 
-### Tailscale: доступ VPS только к нужному порту
+### Egress-контейнер — это проход в tailnet
 
-Разрешите ноде VPS (`tag:vps`) доступ только к `tcp:4096` на локальной машине (`tag:dev`). Основной вариант — **`grants`**: и Tailscale, и Headscale называют `acls` legacy. Блок `tests` проверяет политику при каждом изменении.
+**Любой** контейнер в сети `traefik-public` может подключиться к `tailscale-egress:<любой порт>` и попасть на локальную машину. Ограничения:
+
+1. **ACL Tailscale** (главное): ноде VPS разрешены только нужные порты на локальной машине.
+2. **Пароль opencode** (обязательно, см. ниже).
+3. По желанию — middlewares Traefik (`ipallowlist`, `basicauth`, примеры в [`compose.yaml`](compose.yaml)). Они защищают только путь через Traefik, но не прямой доступ из `traefik-public`.
+
+### Tailscale ACL: доступ VPS только к нужному порту
+
+Основной вариант — **`grants`**: и Tailscale, и Headscale называют `acls` legacy. Блок `tests` проверяет политику при каждом изменении.
 
 ```hujson
 {
@@ -147,7 +152,7 @@ flowchart LR
 }
 ```
 
-Эквивалент на legacy `acls` (оба формата могут сосуществовать в одном файле политики):
+Эквивалент на legacy `acls`:
 
 ```hujson
 {
@@ -156,9 +161,7 @@ flowchart LR
     "tag:dev": ["autogroup:admin"],
   },
   "acls": [
-    // VPS (Traefik) may reach only port 4096 on dev machines.
     {"action": "accept", "src": ["tag:vps"], "proto": "tcp", "dst": ["tag:dev:4096"]},
-    // Admins keep full access to their own devices (adjust to taste).
     {"action": "accept", "src": ["autogroup:admin"], "dst": ["*:*"]},
   ],
   "tests": [
@@ -169,59 +172,39 @@ flowchart LR
 
 Несколько портов: `"ip": ["tcp:4096", "tcp:8080"]` в grants или `"dst": ["tag:dev:4096,8080"]` в acls.
 
-Замечания:
-- Теги нужно объявить в `tagOwners` до использования. Тег на устройстве заменяет его пользовательскую identity. Если не хотите тегировать ноутбук, укажите в `dst` пользователя (`"alice@example.com:4096"`) или алиас из `hosts` на его `100.x.y.z`.
-- Политика нового tailnet по умолчанию разрешает всё. Как только вы её заменяете правилами выше, действует deny by default.
+- Теги нужно объявить в `tagOwners`. Тег VPS-контейнеру задаётся либо в самом auth key, либо через `TS_EXTRA_ARGS=--advertise-tags=tag:vps`.
+- Если не хотите тегировать ноутбук, укажите в `dst` пользователя (`"alice@example.com:4096"`).
+- Политика нового tailnet разрешает всё; после замены правилами выше действует deny by default.
 
-**Headscale** (0.29.x):
-- Поддерживаются и `grants` (с 0.29.0), и `acls`. Headscale тоже рекомендует grants. Блок `tests` выполняется (beta) при `headscale policy set`, `headscale policy check` и перезагрузке по SIGHUP; проваленный тест отклоняет запись.
-- Пользователи записываются с `@`: `alice@`.
-- `autogroup:admin` не поддерживается — в `tagOwners` и в админском grant замените его на пользователя:
-  ```hujson
-  "tagOwners": {"tag:vps": ["alice@"], "tag:dev": ["alice@"]},
-  // ...
-  {"src": ["alice@"], "dst": ["*"], "ip": ["*"]},
-  ```
-- Если политика не загружена, Headscale разрешает весь трафик.
+**Headscale** (0.29.x): поддерживает `grants` и `acls`; пользователи пишутся как `alice@`; `autogroup:admin` не поддерживается — замените на пользователя. В `TS_EXTRA_ARGS` добавьте `--login-server=https://headscale.example.com`. Если политика не загружена, Headscale разрешает весь трафик.
 
 ### opencode: пароль обязателен
 
-`opencode serve` без пароля открывает все эндпоинты, включая PTY WebSocket (`/pty/:id/connect`). За Traefik это фактически **публичный RCE**. Поэтому:
+`opencode serve` без пароля открывает все эндпоинты, включая PTY WebSocket (`/pty/:id/connect`). За Traefik это фактически **публичный RCE**.
 
-- Всегда задавайте `OPENCODE_SERVER_PASSWORD` **на локальной машине** (никогда не в YAML Traefik). Он включает HTTP Basic auth; имя пользователя — `OPENCODE_SERVER_USERNAME`, по умолчанию `opencode`. Без пароля `serve` пишет в лог `server is unsecured`.
-  ```bash
-  OPENCODE_SERVER_PASSWORD='…' opencode serve --hostname 0.0.0.0 --port 4096
-  ```
-- Всегда указывайте `--port 4096` явно: значение по умолчанию `0` молча переключается на случайный порт, если 4096 занят.
-- Более строгая альтернатива `0.0.0.0` — `--hostname 100.x.y.z` (tailnet IP): сервис не будет виден в LAN.
-- Дополнительный слой на стороне Traefik (`basicAuth`, `ipAllowList` — закомментированные примеры в [`dynamic/_example-service.yml`](dynamic/_example-service.yml); либо `forwardAuth` к внешнему провайдеру вроде Authelia/oauth2-proxy). Он не заменяет пароль opencode.
-
-### htpasswd вне git
-
-Если используете `basicAuth` с `usersFile`, храните htpasswd-файл **вне репозитория и вне каталога dynamic**, с расширением не `.yml`/`.yaml`/`.toml` (иначе file provider попытается его загрузить), например `/etc/traefik/secrets/opencode.htpasswd`. Хэш генерируется `htpasswd -nB user`. `*.htpasswd` добавлен в `.gitignore`. Никогда не коммитьте inline `users:`, auth keys Tailscale или DNS-токены.
+- Всегда задавайте `OPENCODE_SERVER_PASSWORD` **на локальной машине** (не в `.env` VPS и не в labels). Он включает HTTP Basic auth; имя пользователя — `OPENCODE_SERVER_USERNAME`, по умолчанию `opencode`.
+- Всегда указывайте `--port 4096` явно: значение по умолчанию молча переключается на случайный порт, если 4096 занят.
+- Более строгая альтернатива `0.0.0.0` — `--hostname 100.x.y.z`: сервис не виден в LAN.
 
 ### Ключи Tailscale
 
-- Для локальной машины используйте **одноразовый, не ephemeral, pre-approved** auth key (опционально с тегом). Ephemeral-нода удаляется после неактивности и при повторном подключении получает новый IP — URL в YAML сломается.
-- **Key expiry:** ключ ноды по умолчанию истекает через 180 дней, после этого маршрут отдаёт 502/504. У тегированных нод expiry отключён. Иначе отключите вручную: Admin → Machines → … → *Disable key expiry*. В Headscale по умолчанию ключи не истекают.
-- У тегированной VPS ключ не истекает: удобно, но украденный ключ VPS действует до ручного отзыва.
-
-### Альтернатива
-
-Для простых случаев есть `tailscale serve` (доступ внутри tailnet) и `tailscale funnel` (публикация в интернет под `<tailnet>.ts.net`, только порты 443/8443/10000) — без Traefik и своего домена.
+- **VPS-контейнер:** auth key **не ephemeral** (иначе после простоя нода удалится), желательно **с тегом `tag:vps`** — у тегированных нод не истекает node key. Ключ нужен только при первой регистрации: дальше нода живёт из тома `tailscale-state` (`TS_AUTH_ONCE=true`), так что истечение самого auth key (≤ 90 дней) редеплою не мешает. Если удалить том, понадобится свежий ключ.
+- **Локальная машина:** тоже не ephemeral (IP должен оставаться постоянным). Без тега отключите key expiry вручную: Admin → Machines → … → *Disable key expiry*, иначе через 180 дней маршрут сломается.
+- Секреты только в `.env` / секрете `APP_ENV`. В репозитории — только `.env.example` с заглушками.
 
 ## Troubleshooting
 
 | Симптом | Причина | Решение |
 |---|---|---|
-| `ERR Router uses a nonexistent certificate resolver certificateResolver=<x> routerName=<r>@file`; браузер обычно показывает `TRAEFIK DEFAULT CERT` | Имя resolver ≠ `certificatesResolvers.<name>` в статической конфигурации (регистр важен) или битый `acme.json` (нужны права 600) | Укажите точное имя resolver; проверьте `acme.json` |
-| Быстрый **502**, в DEBUG-логе `dial tcp 100.x.y.z:4096: connect: connection refused` | Сервис слушает `127.0.0.1`, не запущен или неверный порт | `--hostname 0.0.0.0` (или tailnet IP). Проверьте bind: `ss -ltnp` / `lsof -nP -iTCP:4096 -sTCP:LISTEN` / `netstat -ano` |
-| **504** примерно через 30 с, `i/o timeout` | Как правило, пакеты молча отбрасываются: ACL запрещает порт, пир офлайн, нет маршрута в tailnet (в т.ч. sidecar в userspace mode) или истёк ключ ноды | `tailscale status`, `tailscale ping 100.x.y.z`, ACL `tests`, `TS_USERSPACE=false` для sidecar, `local/scripts/check-connectivity.sh 100.x.y.z 4096` |
-| 502 `network is unreachable` / `no route to host` (точный текст не проверен, зависит от маршрутизации хоста) | VPS не в tailnet / `tailscaled` не запущен | `tailscale up` на VPS или запустите sidecar |
-| `WRN HTTP router already configured, skipping` (`origin=<file>`) | Одинаковое имя роутера в нескольких файлах; побеждает первый файл по алфавиту (часто — забытый `_example-service.yml`) | Переименуйте; не деплойте шаблон |
-| `the service "x@file" does not exist` | Опечатка в `service:` или файл с сервисом не распарсился (`error reading configuration file: <name> - ...`) | Исправьте имя или YAML |
-| Изменения не применяются | Неверный путь, `watch: false`, bind mount одного файла, неподдерживаемое расширение или ошибка YAML в **любом другом** файле каталога (блокирует весь reload, лог `Error occurred during watcher callback`) | Монтируйте каталог, смотрите логи, отправьте SIGHUP (`docker kill -s HUP traefik`). `Skipping unchanged configuration` означает, что reload всё-таки прошёл |
-| `Unable to obtain ACME certificate for domains` | DNS не указывает на VPS, закрыты порты 80/443, лимиты Let's Encrypt | `dig +short sub.your-domain.com`, сравните с IP VPS; откройте 80/443 |
-| Два маршрута на один host, отвечает не тот | Одинаковый `Host()` в Docker labels и в файле; по умолчанию побеждает Docker | Уникальный поддомен или явный `priority` на file-роутере |
-
-Больше лог-строк и механики reload — в [`docs/traefik-dynamic-notes.md`](docs/traefik-dynamic-notes.md).
+| `docker compose up` падает: `required variable … is missing a value` | Не задана обязательная переменная в `.env` | Заполните `DOMAIN`, `TS_AUTHKEY`, `TS_TAILNET_TARGET_IP` |
+| Контейнер в цикле рестартов, в логе про IP forwarding | Нет `sysctls: net.ipv4.ip_forward=1` | Не удаляйте `sysctls` из `compose.yaml` |
+| В логе `/dev/net/tun` / `CreateTUN` / `operation not permitted` | Нет TUN-устройства или `NET_ADMIN` | Проверьте `ls -l /dev/net/tun` на хосте; на OpenVZ/LXC попросите хостера включить TUN |
+| Контейнер `unhealthy`, в логе `invalid key` / `node not found` | Auth key истёк/отозван, а состояния ещё нет (первый запуск или удалён том) | Выпустите новый не-ephemeral ключ, обновите `.env` / `APP_ENV` |
+| Traefik не видит роутер `opencode@docker` | Контейнер не healthy, нет `traefik.enable=true` или Traefik не в сети `traefik-public` | `docker compose ps`, `docker network inspect traefik-public` |
+| `defined multiple times with different configurations` | Такое же имя роутера/сервиса в labels другого контейнера | Переименуйте |
+| `ERR Router uses a nonexistent certificate resolver`; браузер показывает `TRAEFIK DEFAULT CERT` | `TRAEFIK_CERTRESOLVER` ≠ `certificatesResolvers.<name>` (регистр важен) | Исправьте в `.env` |
+| `404 page not found` от Traefik | Неверный `TRAEFIK_ENTRYPOINT` или `Host` не совпадает с DNS-именем | Проверьте `.env` и dashboard |
+| Быстрый **502**, `connection refused` | Сервис слушает `127.0.0.1`, не запущен или другой порт | `--hostname 0.0.0.0`; `lsof -nP -iTCP:4096 -sTCP:LISTEN` на локальной машине |
+| **504** примерно через 30 с | Локальная машина офлайн, ACL запрещает порт, истёк node key или `TS_USERSPACE` не `false` | `docker exec tailscale-egress tailscale ping 100.x.y.z`; проверьте ACL `tests` |
+| Сменился tailnet-IP локальной машины | Нода пересоздана (ephemeral-ключ, logout) | Обновите `TS_TAILNET_TARGET_IP` и перезапустите контейнер |
+| `Unable to obtain ACME certificate` | DNS не указывает на VPS, закрыты 80/443, лимиты Let's Encrypt | `dig +short opencode.your-domain.com` |

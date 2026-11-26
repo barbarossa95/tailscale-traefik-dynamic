@@ -16,7 +16,7 @@
 # Путь к .env можно переопределить через ENV_FILE=/path/to/.env.
 #
 # Рекомендуемый auth key: одноразовый (one-off), НЕ ephemeral, pre-approved,
-# при желании с тегом. Ephemeral-узел удаляется и получает новый IP — YAML ломается.
+# при желании с тегом. Ephemeral-узел удаляется и получает новый IP — TS_TAILNET_TARGET_IP на VPS ломается.
 #
 # Пароль sudo (если нужен) запрашивается один раз в начале (sudo -v).
 # Без TAILSCALE_AUTHKEY `tailscale up` печатает URL для входа в браузере и ждёт
@@ -175,6 +175,6 @@ fi
 TS_IP="$(as_root tailscale ip -4 2>/dev/null | head -n1 || true)"
 [[ -n "$TS_IP" ]] || die "connected, but no tailnet IPv4 address was reported"
 log "tailnet IPv4: ${TS_IP}"
-log "use it in Traefik dynamic config: url: \"http://${TS_IP}:<PORT>\""
+log "put it into the VPS .env: TS_TAILNET_TARGET_IP=${TS_IP}"
 log "consider disabling node key expiry for this machine (Admin -> Machines -> ... -> Disable key expiry)"
 printf '%s\n' "$TS_IP"
