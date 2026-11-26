@@ -1,0 +1,22 @@
+# Динамическая конфигурация Traefik (file provider): opencode через Tailscale.
+# Traefik превращает имена в opencode@file / opencode-svc@file. Они должны быть уникальны
+# во ВСЕХ файлах директории (при дубликате побеждает первый файл по алфавиту).
+# БЕЗОПАСНОСТЬ: opencode на локальной машине обязан запускаться с OPENCODE_SERVER_PASSWORD
+# (см. local/README.md). Пароль задаётся только там, никогда не в этом YAML.
+http:
+  routers:
+    opencode:
+      rule: "Host(`opencode.your-domain.com`)"   # уникальный поддомен для каждого сервиса
+      entryPoints:
+        - websecure                              # имя entrypoint из вашей статической конфигурации
+      service: opencode-svc
+      tls:
+        certResolver: letsencrypt                # заменить на certificatesResolvers.<name> из статической конфигурации
+      # middlewares:                             # необязательный дополнительный слой, примеры в _example-service.yml
+      #   - opencode-ipallowlist
+  services:
+    opencode-svc:
+      loadBalancer:
+        servers:
+          - url: "http://100.x.y.z:4096"         # tailnet-IP локальной машины (`tailscale ip -4`), числовой, не MagicDNS
+        passHostHeader: true                     # по умолчанию и так true; указано явно
